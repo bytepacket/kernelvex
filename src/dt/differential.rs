@@ -52,7 +52,91 @@
 
 use crate::dt::model::{Arcade, CurvatureDrive, Drivetrain, Tank};
 use crate::util::utils::GroupErrors;
-use crate::{MotorGroup, OmniWheel, QLength, Vec2};
+use crate::{MotorGroup, OmniWheel, QAngle, QLength, Vec2};
+use std::time::{Duration, Instant};
+
+/// A timestamped snapshot of cumulative left and right wheel travel.
+#[derive(Debug, Clone, Copy)]
+pub struct DriveMotionSnapshot {
+    captured_at: Instant,
+    left_travel: QLength,
+    right_travel: QLength,
+}
+
+impl DriveMotionSnapshot {
+    /// Returns when the encoder readings were captured.
+    pub const fn captured_at(&self) -> Instant {
+        self.captured_at
+    }
+
+    /// Returns cumulative travel of the left drivetrain side.
+    pub const fn left_travel(&self) -> QLength {
+        self.left_travel
+    }
+
+    /// Returns cumulative travel of the right drivetrain side.
+    pub const fn right_travel(&self) -> QLength {
+        self.right_travel
+    }
+
+    /// Computes the incremental travel since an earlier snapshot.
+    pub fn delta_since(self, previous: Self) -> Result<DriveMotionDelta, MotionSampleError> {
+        let elapsed = self
+            .captured_at
+            .checked_duration_since(previous.captured_at)
+            .filter(|duration| !duration.is_zero())
+            .ok_or(MotionSampleError::InvalidTimestamp)?;
+
+        Ok(DriveMotionDelta {
+            elapsed,
+            left_travel: self.left_travel - previous.left_travel,
+            right_travel: self.right_travel - previous.right_travel,
+        })
+    }
+}
+
+/// Differential wheel travel over a positive time interval.
+#[derive(Debug, Clone, Copy)]
+pub struct DriveMotionDelta {
+    elapsed: Duration,
+    left_travel: QLength,
+    right_travel: QLength,
+}
+
+impl DriveMotionDelta {
+    /// Returns the time between the encoder snapshots.
+    pub const fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+
+    /// Returns average forward travel of the robot center.
+    pub fn forward_travel(&self) -> QLength {
+        (self.left_travel + self.right_travel) / 2.0
+    }
+
+    /// Returns the heading change computed from wheel travel and track width.
+    ///
+    /// Positive angles indicate counter-clockwise rotation.
+    pub fn heading_change(&self, track_width: QLength) -> Result<QAngle, MotionSampleError> {
+        let width_m = track_width.as_meters();
+        if !width_m.is_finite() || width_m <= 0.0 {
+            return Err(MotionSampleError::InvalidTrackWidth);
+        }
+
+        Ok(QAngle::from_radians(
+            (self.right_travel - self.left_travel).as_meters() / width_m,
+        ))
+    }
+}
+
+/// An invalid encoder-snapshot interval or drivetrain geometry value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionSampleError {
+    /// The new snapshot is not later than the previous snapshot.
+    InvalidTimestamp,
+    /// Track width must be finite and greater than zero.
+    InvalidTrackWidth,
+}
 
 /// A differential (tank-style) drivetrain with left and right motor groups.
 ///
@@ -89,7 +173,7 @@ pub struct DifferentialDrive {
     /// Gear ratio (motor rotations per wheel rotation).
     ratio: f64,
     /// Exponential drive scaling configuration.
-    expo: ExpoDrive
+    expo: ExpoDrive,
 }
 
 /// Exponential drive scaling for smoother joystick control.
@@ -136,7 +220,11 @@ impl ExpoDrive {
     /// * `n` - Curve shape parameter (typically 1.0 to 3.0)
     /// * `k` - Scaling factor (typically 1.0)
     pub fn new(n: f64, k: f64, eps: Option<f64>) -> Self {
-        Self { n, k, eps: eps.unwrap_or(0.0) }
+        Self {
+            n,
+            k,
+            eps: eps.unwrap_or(0.0),
+        }
     }
 
     /// Applies exponential scaling to joystick inputs.
@@ -166,11 +254,14 @@ impl ExpoDrive {
             return Vec2::<f64>::new(0.0, 0.0);
         }
 
-        let m = libm::pow(libm::pow(libm::fabs(x), self.n+2.) + libm::pow(libm::fabs(y), self.n+2.), 1./(self.n+2.));
-        let f = libm::pow(m, self.k)/libm::sqrt(x*x + y*y);
+        let m = libm::pow(
+            libm::pow(libm::fabs(x), self.n + 2.) + libm::pow(libm::fabs(y), self.n + 2.),
+            1. / (self.n + 2.),
+        );
+        let f = libm::pow(m, self.k) / libm::sqrt(x * x + y * y);
 
-        let mut fx = f*x;
-        let mut fy = f*y;
+        let mut fx = f * x;
+        let mut fy = f * y;
 
         if fx <= self.eps {
             fx = 0.;
@@ -209,8 +300,22 @@ impl DifferentialDrive {
     /// );
     /// ```
     #[inline]
-    pub fn new(left: MotorGroup, right: MotorGroup, expo: ExpoDrive, wheel: OmniWheel, width: QLength, ratio: f64) -> Self {
-        Self { left, right, expo, wheel, width, ratio }
+    pub fn new(
+        left: MotorGroup,
+        right: MotorGroup,
+        expo: ExpoDrive,
+        wheel: OmniWheel,
+        width: QLength,
+        ratio: f64,
+    ) -> Self {
+        Self {
+            left,
+            right,
+            expo,
+            wheel,
+            width,
+            ratio,
+        }
     }
 
     /// Returns the track width of the drivetrain.
@@ -221,6 +326,23 @@ impl DifferentialDrive {
     /// Returns a reference to the wheel type.
     pub fn wheel(&self) -> &OmniWheel {
         &self.wheel
+    }
+
+    /// Reads timestamped cumulative wheel travel from the motor encoders.
+    ///
+    /// Call this repeatedly and use [`DriveMotionSnapshot::delta_since`] to
+    /// obtain increments for odometry prediction. Motor-group read failures are
+    /// returned instead of being replaced with zero motion.
+    pub async fn motion_snapshot(&self) -> Result<DriveMotionSnapshot, GroupErrors> {
+        let left_position = self.left.position().await?;
+        let right_position = self.right.position().await?;
+        let distance_per_radian = self.ratio * self.wheel.size().as_meters() * 0.5;
+
+        Ok(DriveMotionSnapshot {
+            captured_at: Instant::now(),
+            left_travel: QLength::from_meters(left_position.as_radians() * distance_per_radian),
+            right_travel: QLength::from_meters(right_position.as_radians() * distance_per_radian),
+        })
     }
 }
 
@@ -332,6 +454,55 @@ impl CurvatureDrive for DifferentialDrive {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_timestamped_forward_and_turning_increments() {
+        let captured_at = Instant::now();
+        let previous = DriveMotionSnapshot {
+            captured_at,
+            left_travel: QLength::from_meters(0.0),
+            right_travel: QLength::from_meters(0.0),
+        };
+        let current = DriveMotionSnapshot {
+            captured_at: captured_at + Duration::from_millis(20),
+            left_travel: QLength::from_meters(0.2),
+            right_travel: QLength::from_meters(0.4),
+        };
+
+        let delta = current.delta_since(previous).unwrap();
+
+        assert_eq!(delta.elapsed(), Duration::from_millis(20));
+        assert!((delta.forward_travel().as_meters() - 0.3).abs() < 1e-12);
+        assert!(
+            (delta
+                .heading_change(QLength::from_meters(0.4))
+                .unwrap()
+                .as_radians()
+                - 0.5)
+                .abs()
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn rejects_non_increasing_motion_timestamps() {
+        let captured_at = Instant::now();
+        let snapshot = DriveMotionSnapshot {
+            captured_at,
+            left_travel: QLength::from_meters(0.0),
+            right_travel: QLength::from_meters(0.0),
+        };
+
+        assert_eq!(
+            snapshot.delta_since(snapshot).unwrap_err(),
+            MotionSampleError::InvalidTimestamp
+        );
+    }
+}
+
 impl Drivetrain for DifferentialDrive {
     /// Estimates linear velocity from motor encoders (IME fallback).
     ///
@@ -352,13 +523,11 @@ impl Drivetrain for DifferentialDrive {
     async fn linear_velocity(&self) -> Result<f64, GroupErrors> {
         let left = self.left.velocity().await? as f64;
         let right = self.right.velocity().await? as f64;
-        let avg = (left+right)/2.;
+        let avg = (left + right) / 2.;
 
         let vel = avg * self.ratio * (std::f64::consts::TAU / 60.) * self.wheel.size().as_meters();
 
         Ok(vel)
-
-
     }
 
     /// Estimates angular velocity from motor encoders (IME fallback).
@@ -394,4 +563,3 @@ impl Drivetrain for DifferentialDrive {
         Ok(angular_vel)
     }
 }
-

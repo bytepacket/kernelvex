@@ -1,4 +1,4 @@
-use kernelvex::motion::trajectory::{Bezier, Trajectory, TrajectoryPoint};
+use kernelvex::motion::trajectory::{Bezier, Trajectory, TrajectoryError, TrajectoryPoint};
 use kernelvex::odom::pose::Pose;
 use kernelvex::util::si::Vec2;
 use kernelvex::util::si::{QAngle, QTime};
@@ -136,6 +136,41 @@ fn test_trajectory_sample_empty() {
 }
 
 #[test]
+fn trajectory_rejects_non_increasing_timestamps() {
+    let first = TrajectoryPoint::new(Pose::identity(), 0.0, 0.0, QTime::from_sec(1.0));
+    let second = TrajectoryPoint::new(Pose::identity(), 0.0, 0.0, QTime::from_sec(1.0));
+
+    assert_eq!(
+        Trajectory::try_from_points(vec![first, second]).unwrap_err(),
+        TrajectoryError::NonIncreasingTime
+    );
+
+    let mut trajectory = Trajectory::new();
+    trajectory.try_push(first).unwrap();
+    assert_eq!(
+        trajectory.try_push(second).unwrap_err(),
+        TrajectoryError::NonIncreasingTime
+    );
+}
+
+#[test]
+fn trajectory_rejects_non_finite_points_and_sample_times() {
+    let invalid_point = TrajectoryPoint::new(
+        Pose::new(Vec2::new(f64::NAN, 0.0), QAngle::from_radians(0.0)),
+        0.0,
+        0.0,
+        QTime::from_sec(0.0),
+    );
+    assert_eq!(
+        Trajectory::try_from_points(vec![invalid_point]).unwrap_err(),
+        TrajectoryError::NonFinitePoint
+    );
+
+    let trajectory = Trajectory::new();
+    assert!(trajectory.sample(QTime::from_sec(f64::NAN)).is_none());
+}
+
+#[test]
 fn test_bezier_to_trajectory_endpoints() {
     let bezier = Bezier::new(
         Vec2::<f64>::new(0.0, 0.0),
@@ -167,6 +202,100 @@ fn test_bezier_point() {
     );
 
     println!("{:?}", bezier.point(0.7));
+}
+
+#[test]
+#[should_panic(expected = "Bézier parameter must be finite and within [0, 1]")]
+fn bezier_rejects_negative_parameter() {
+    let bezier = Bezier::new(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(2.0, 1.0),
+    );
+    bezier.point(-0.1);
+}
+
+#[test]
+fn bezier_arc_length_sampling_has_nearly_equal_segment_lengths() {
+    let bezier = Bezier::new(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(0.0, 1.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(1.0, 0.0),
+    );
+    let trajectory = bezier
+        .to_trajectory_by_arc_length(QTime::from_sec(2.0), 5)
+        .unwrap();
+    let parameter_for_point = |point: Vec2<f64>| {
+        (0..=10_000)
+            .map(|index| {
+                let t = index as f64 / 10_000.0;
+                let curve_point = bezier.point(t);
+                let distance_squared =
+                    (curve_point.x - point.x).powi(2) + (curve_point.y - point.y).powi(2);
+                (t, distance_squared)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0
+    };
+    let segment_lengths: Vec<f64> = trajectory
+        .points()
+        .windows(2)
+        .map(|pair| {
+            let start_t = parameter_for_point(pair[0].pose.position());
+            let end_t = parameter_for_point(pair[1].pose.position());
+            let mut previous = bezier.point(start_t);
+            (1..=100)
+                .map(|index| {
+                    let t = start_t + (end_t - start_t) * index as f64 / 100.0;
+                    let current = bezier.point(t);
+                    let distance = ((current.x - previous.x).powi(2)
+                        + (current.y - previous.y).powi(2))
+                    .sqrt();
+                    previous = current;
+                    distance
+                })
+                .sum()
+        })
+        .collect();
+    let average = segment_lengths.iter().sum::<f64>() / segment_lengths.len() as f64;
+
+    assert!(
+        segment_lengths
+            .iter()
+            .all(|length| (length - average).abs() < 0.005)
+    );
+    assert!(
+        trajectory
+            .points()
+            .iter()
+            .all(|point| (point.linear_velocity - average / 0.5).abs() < 0.01)
+    );
+}
+
+#[test]
+fn bezier_trajectory_generation_rejects_invalid_duration_and_sample_count() {
+    let bezier = Bezier::new(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(2.0, 1.0),
+    );
+
+    assert_eq!(
+        bezier
+            .try_to_trajectory(QTime::from_sec(0.0), 5, 1.0)
+            .unwrap_err(),
+        TrajectoryError::InvalidDuration
+    );
+    assert_eq!(
+        bezier
+            .try_to_trajectory(QTime::from_sec(1.0), 1, 1.0)
+            .unwrap_err(),
+        TrajectoryError::TooFewSamples
+    );
 }
 
 // =============================================================================

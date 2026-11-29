@@ -47,7 +47,14 @@
 //! println!("Distance traveled: {} inches", distance.as_inches());
 //! ```
 
+use crate::odom::estimate::{
+    BodyMotion, EstimatorError, MotionNoise, PoseCovariance, PoseEstimate,
+};
 use crate::odom::pose::Pose;
+use crate::odom::range::{
+    FieldBounds, RangeObservation, RangeSensorMount, RangeUpdateConfig, RangeUpdateError,
+    RangeUpdateOutcome,
+};
 use crate::odom::wheel::Encoder::{Adi, Smart};
 use crate::util::si::QLength;
 use crate::util::utils::{Orientation, TrackingWheelOrientation};
@@ -59,13 +66,46 @@ use std::time::{Duration, Instant};
 use vexide::adi::encoder::AdiEncoder;
 use vexide::smart::imu::InertialSensor;
 use vexide::smart::rotation::RotationSensor;
-use vexide_async::task::{Task, spawn};
+use vexide_async::task::{spawn, Task};
 use vexide_async::time::sleep;
 
 #[derive(Debug)]
 pub enum Encoder {
     Adi(AdiEncoder<360>),
     Smart(RotationSensor),
+}
+
+/// Failure while reading a tracking-wheel encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingWheelReadError {
+    /// The encoder did not return a position.
+    EncoderReadFailed,
+    /// The encoder position or resulting distance was not finite.
+    InvalidReading,
+}
+
+/// Failure while constructing a tracking rig from its initial sensor state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingRigInitError {
+    /// At most two horizontal and two vertical tracking wheels are supported.
+    TooManyWheels,
+    /// No IMU or usable pair of parallel forward wheels was provided.
+    MissingHeadingSource,
+    /// Available heading sensors could not provide an initial heading.
+    HeadingUnavailable,
+    /// A tracking-wheel encoder could not be read during initialization.
+    EncoderReadFailed,
+}
+
+/// Latest recoverable issue reported by a running tracking rig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingError {
+    /// Neither the IMU nor the wheel-heading fallback produced a reading.
+    HeadingUnavailable,
+    /// A tracking-wheel encoder position could not be read.
+    EncoderReadFailed,
+    /// Odometry inputs could not be used by covariance prediction.
+    Estimator(EstimatorError),
 }
 
 /// Types of omni wheels available for tracking.
@@ -215,21 +255,25 @@ impl TrackingWheel {
     ///
     /// The total distance traveled as [`QLength`].
     ///
-    /// # Panics
-    ///
-    /// Panics if the encoder position cannot be read.
     pub fn distance(&self) -> QLength {
-        let circumference = self.wheel.size() * std::f64::consts::PI;
+        self.try_distance()
+            .expect("failed to read tracking-wheel encoder")
+    }
 
-        let rotations = match &self.encoder {
-            Adi(encoder) => QAngle::from_turns(encoder.position().unwrap().as_turns()),
-            Smart(encoder) => QAngle::from_turns(encoder.position().unwrap().as_turns()),
+    /// Reads encoder position and converts it to cumulative wheel travel.
+    pub fn try_distance(&self) -> Result<QLength, TrackingWheelReadError> {
+        let position = match &self.encoder {
+            Adi(encoder) => encoder
+                .position()
+                .map(|position| QAngle::from_turns(position.as_turns()))
+                .map_err(|_| TrackingWheelReadError::EncoderReadFailed)?,
+            Smart(encoder) => encoder
+                .position()
+                .map(|position| QAngle::from_turns(position.as_turns()))
+                .map_err(|_| TrackingWheelReadError::EncoderReadFailed)?,
         };
 
-        let distance =
-            (circumference * std::f64::consts::PI * rotations.as_radians()) / self.gearing;
-
-        distance
+        wheel_travel(self.wheel.size(), position, self.gearing)
     }
 
     /// Returns the distance traveled since the last call to `delta`.
@@ -247,10 +291,16 @@ impl TrackingWheel {
     /// The first call after construction or [`reset`](Self::reset) will return
     /// the total distance, as the previous value is initialized to zero.
     pub fn delta(&mut self) -> QLength {
+        self.try_delta()
+            .expect("failed to read tracking-wheel encoder")
+    }
+
+    /// Returns the distance traveled since the last successful call.
+    pub fn try_delta(&mut self) -> Result<QLength, TrackingWheelReadError> {
         let previous = self.total;
-        let current = self.distance();
+        let current = self.try_distance()?;
         self.total = current;
-        current - previous
+        Ok(current - previous)
     }
 
     /// Resets the encoder position and internal tracking state to zero.
@@ -317,6 +367,27 @@ impl TrackingWheel {
     }
 }
 
+fn wheel_travel(
+    diameter: QLength,
+    encoder_position: QAngle,
+    gearing: f64,
+) -> Result<QLength, TrackingWheelReadError> {
+    let diameter_m = diameter.as_meters();
+    let position_rad = encoder_position.as_radians();
+    if !diameter_m.is_finite()
+        || diameter_m <= 0.0
+        || !position_rad.is_finite()
+        || !gearing.is_finite()
+        || gearing <= 0.0
+    {
+        return Err(TrackingWheelReadError::InvalidReading);
+    }
+
+    Ok(QLength::from_meters(
+        diameter_m * 0.5 * position_rad / gearing,
+    ))
+}
+
 /// A complete odometry tracking system with multiple wheels and optional IMU.
 ///
 /// `TrackingRig` runs a background task that continuously updates the robot's
@@ -373,67 +444,120 @@ pub struct TrackingRig {
     _task: Task<()>,
 }
 
+/// Consistent snapshot of the tracking rig's pose and latest odometry increment.
+#[derive(Debug, Clone, Copy)]
+pub struct TrackingSnapshot {
+    pose: Pose,
+    covariance: Option<PoseCovariance>,
+    motion: BodyMotion,
+    updated_at: Instant,
+    last_error: Option<TrackingError>,
+}
+
+impl TrackingSnapshot {
+    /// Returns the current pose estimate.
+    pub const fn pose(&self) -> Pose {
+        self.pose
+    }
+
+    /// Returns covariance when prediction noise has been configured.
+    pub const fn covariance(&self) -> Option<PoseCovariance> {
+        self.covariance
+    }
+
+    /// Returns the pose and covariance together when prediction is configured.
+    pub fn estimate(&self) -> Option<PoseEstimate> {
+        self.covariance
+            .map(|covariance| PoseEstimate::new(self.pose, covariance))
+    }
+
+    /// Returns the most recently integrated robot-local motion increment.
+    pub const fn motion(&self) -> BodyMotion {
+        self.motion
+    }
+
+    /// Returns when this pose and motion increment were produced.
+    pub const fn updated_at(&self) -> Instant {
+        self.updated_at
+    }
+
+    /// Returns the most recent rejected sensor or prediction input, if any.
+    pub const fn last_error(&self) -> Option<TrackingError> {
+        self.last_error
+    }
+}
+
 impl TrackingRig {
     /// Creates a new tracking rig and starts the background odometry task.
     ///
-    /// # Arguments
-    ///
-    /// * `origin` - The initial pose of the robot (position and heading)
-    /// * `horizontal` - Array of horizontal tracking wheels (measure lateral movement).
-    ///                  Maximum of 2 wheels allowed.
-    /// * `vertical` - Array of vertical tracking wheels (measure forward/backward movement).
-    ///                Maximum of 2 wheels allowed.
-    /// * `imu` - Optional inertial sensor for heading. If `None`, two parallel forward
-    ///           wheels are required to compute heading from wheel differential.
-    ///
-    /// # Type Parameters
-    ///
-    /// * `N` - Number of horizontal tracking wheels (0-2)
-    /// * `U` - Number of vertical tracking wheels (0-2)
+    /// Prefer [`try_new`](Self::try_new) when sensor initialization errors should be handled.
     ///
     /// # Panics
     ///
-    /// Panics if:
-    /// - More than 2 horizontal or vertical tracking wheels are provided
-    /// - No IMU is provided AND no pair of parallel forward wheels exists
-    ///
-    /// # Returns
-    ///
-    /// A new `TrackingRig` that immediately begins updating pose estimates.
+    /// Panics if tracking-wheel configuration or initial sensor reads are invalid.
     #[inline]
-
     pub fn new<const N: usize, const U: usize>(
         origin: Pose,
         horizontal: [TrackingWheel; N],
         vertical: [TrackingWheel; U],
         imu: Option<InertialSensor>,
     ) -> Self {
-        const {
-            assert!(N <= 2 || U <= 2, "cannot have over 2 tracking wheels each");
+        Self::try_new(origin, horizontal, vertical, imu)
+            .unwrap_or_else(|error| panic!("failed to initialize tracking rig: {error:?}"))
+    }
+
+    /// Creates a tracking rig while returning initialization and sensor errors.
+    ///
+    /// The rig requires at most two wheels in each orientation and either an
+    /// IMU or two parallel forward wheels for heading.
+    pub fn try_new<const N: usize, const U: usize>(
+        origin: Pose,
+        horizontal: [TrackingWheel; N],
+        vertical: [TrackingWheel; U],
+        imu: Option<InertialSensor>,
+    ) -> Result<Self, TrackingRigInitError> {
+        if N > 2 || U > 2 {
+            return Err(TrackingRigInitError::TooManyWheels);
         }
 
         let mut h_wheels: Vec<TrackingWheel, 2> = Vec::from_array(horizontal);
-
         let mut v_wheels: Vec<TrackingWheel, 2> = Vec::from_array(vertical);
-
         let parallel_indices = find_parallel_forward_indices(&h_wheels);
 
-        assert!(
-            imu.is_some() || parallel_indices.is_some(),
-            "gyro or two parallel forward wheels are required to determine heading"
-        );
+        if imu.is_none() && parallel_indices.is_none() {
+            return Err(TrackingRigInitError::MissingHeadingSource);
+        }
 
         let initial_heading =
-            compute_raw_heading(imu.as_ref(), parallel_indices.as_ref(), &mut h_wheels[..])
-                .unwrap_or_default();
-        let initial_forward: Vec<f64, 2> = v_wheels
-            .iter_mut()
-            .map(|wheel| wheel.distance().as_meters())
-            .collect();
-        let initial_sideways: f64 = h_wheels
-            .iter_mut()
-            .map(|wheel| wheel.distance().as_meters())
-            .sum();
+            match compute_raw_heading(imu.as_ref(), parallel_indices.as_ref(), &mut h_wheels[..]) {
+                Ok(heading) => heading,
+                Err(HeadingError::Imu(Some(fallback_heading))) => fallback_heading,
+                Err(_) => return Err(TrackingRigInitError::HeadingUnavailable),
+            };
+
+        let mut initial_forward = Vec::<f64, 2>::new();
+        for wheel in &v_wheels {
+            initial_forward
+                .push(
+                    wheel
+                        .try_distance()
+                        .map_err(|_| TrackingRigInitError::EncoderReadFailed)?
+                        .as_meters(),
+                )
+                .map_err(|_| TrackingRigInitError::TooManyWheels)?;
+        }
+
+        let mut initial_sideways = Vec::<f64, 2>::new();
+        for wheel in &h_wheels {
+            initial_sideways
+                .push(
+                    wheel
+                        .try_distance()
+                        .map_err(|_| TrackingRigInitError::EncoderReadFailed)?
+                        .as_meters(),
+                )
+                .map_err(|_| TrackingRigInitError::TooManyWheels)?;
+        }
 
         let initial_forward_travel = if initial_forward.is_empty() {
             0.0
@@ -443,6 +567,11 @@ impl TrackingRig {
 
         let data = Rc::new(RefCell::new(TrackingData {
             pose: origin,
+            covariance: None,
+            motion_noise: None,
+            last_motion: BodyMotion::zero(),
+            updated_at: Instant::now(),
+            last_error: None,
             raw_heading: initial_heading,
             heading_offset: origin.heading(),
             forward_travel: initial_forward_travel,
@@ -459,15 +588,15 @@ impl TrackingRig {
                 imu,
                 task_data,
                 parallel_indices,
-                Vec::from_slice(&initial_forward).unwrap(),
-                Vec::from_slice(&[initial_sideways]).unwrap(),
+                initial_forward,
+                initial_sideways,
                 initial_heading,
                 initial_forward_travel,
             )
             .await;
         });
 
-        Self { data, _task: task }
+        Ok(Self { data, _task: task })
     }
 
     /// Returns the latest pose estimate.
@@ -480,6 +609,96 @@ impl TrackingRig {
     /// The current [`Pose`] estimate (position and heading).
     pub fn pose(&self) -> Pose {
         self.data.borrow().pose
+    }
+
+    /// Returns a consistent pose, covariance, and motion snapshot.
+    pub fn snapshot(&self) -> TrackingSnapshot {
+        let data = self.data.borrow();
+        TrackingSnapshot {
+            pose: data.pose,
+            covariance: data.covariance,
+            motion: data.last_motion,
+            updated_at: data.updated_at,
+            last_error: data.last_error,
+        }
+    }
+
+    /// Returns the current pose estimate when covariance prediction is enabled.
+    pub fn estimate(&self) -> Option<PoseEstimate> {
+        self.snapshot().estimate()
+    }
+
+    /// Applies a quality-gated range correction and persists accepted estimates.
+    ///
+    /// Covariance prediction must first be enabled with
+    /// [`configure_prediction`](Self::configure_prediction) or initialized with
+    /// [`set_estimate`](Self::set_estimate).
+    pub fn apply_range_observation(
+        &self,
+        observation: &RangeObservation,
+        mount: RangeSensorMount,
+        field: FieldBounds,
+        now: Instant,
+        config: RangeUpdateConfig,
+    ) -> Result<RangeUpdateOutcome, RangeUpdateError> {
+        let estimate = self
+            .estimate()
+            .ok_or(RangeUpdateError::CovarianceUnavailable)?;
+        let outcome = observation.update_estimate(estimate, mount, field, now, config)?;
+        if let RangeUpdateOutcome::Accepted { estimate, .. } = outcome {
+            self.set_estimate(estimate);
+        }
+        Ok(outcome)
+    }
+
+    /// Resets the tracking rig's canonical pose and heading offset.
+    ///
+    /// If covariance prediction is enabled, this resets covariance to zero.
+    /// Use [`set_estimate`](Self::set_estimate) when the initial pose is uncertain.
+    pub fn set_pose(&self, pose: Pose) {
+        let mut data = self.data.borrow_mut();
+        data.pose = pose;
+        data.heading_offset = pose.heading() - data.raw_heading;
+        if data.covariance.is_some() {
+            data.covariance = Some(PoseCovariance::zero());
+        }
+        data.last_motion = BodyMotion::zero();
+        data.updated_at = Instant::now();
+        data.last_error = None;
+    }
+
+    /// Sets the canonical pose and covariance.
+    ///
+    /// This does not enable covariance propagation; call
+    /// [`configure_prediction`](Self::configure_prediction) to provide motion noise.
+    pub fn set_estimate(&self, estimate: PoseEstimate) {
+        let mut data = self.data.borrow_mut();
+        data.pose = estimate.pose();
+        data.covariance = Some(estimate.covariance());
+        data.heading_offset = estimate.pose().heading() - data.raw_heading;
+        data.last_motion = BodyMotion::zero();
+        data.updated_at = Instant::now();
+        data.last_error = None;
+    }
+
+    /// Enables covariance propagation using caller-calibrated per-step noise.
+    ///
+    /// The values are kept alongside the tracking state and used by its
+    /// background odometry task. This method does not perform sensor updates.
+    pub fn configure_prediction(
+        &self,
+        initial_covariance: PoseCovariance,
+        motion_noise: MotionNoise,
+    ) {
+        let mut data = self.data.borrow_mut();
+        data.covariance = Some(initial_covariance);
+        data.motion_noise = Some(motion_noise);
+        data.last_error = None;
+    }
+
+    /// Disables covariance propagation while preserving the current pose.
+    pub fn disable_prediction_covariance(&self) {
+        self.data.borrow_mut().covariance = None;
     }
 
     /// Returns the latest linear velocity estimate in meters per second.
@@ -556,14 +775,36 @@ impl TrackingRig {
         loop {
             sleep(Duration::from_millis(10)).await;
 
-            let forward_data: Vec<(f64, f64), 2> = forward
-                .iter_mut()
-                .map(|wheel| (wheel.distance().as_meters(), wheel.offset().as_meters()))
+            let forward_data: Result<Vec<(f64, f64), 2>, TrackingWheelReadError> = forward
+                .iter()
+                .map(|wheel| {
+                    wheel
+                        .try_distance()
+                        .map(|distance| (distance.as_meters(), wheel.offset().as_meters()))
+                })
                 .collect();
-            let sideways_data: Vec<(f64, f64), 2> = sideways
-                .iter_mut()
-                .map(|wheel| (wheel.distance().as_meters(), wheel.offset().as_meters()))
+            let forward_data = match forward_data {
+                Ok(readings) => readings,
+                Err(_) => {
+                    data.borrow_mut().last_error = Some(TrackingError::EncoderReadFailed);
+                    continue;
+                }
+            };
+            let sideways_data: Result<Vec<(f64, f64), 2>, TrackingWheelReadError> = sideways
+                .iter()
+                .map(|wheel| {
+                    wheel
+                        .try_distance()
+                        .map(|distance| (distance.as_meters(), wheel.offset().as_meters()))
+                })
                 .collect();
+            let sideways_data = match sideways_data {
+                Ok(readings) => readings,
+                Err(_) => {
+                    data.borrow_mut().last_error = Some(TrackingError::EncoderReadFailed);
+                    continue;
+                }
+            };
 
             let raw_heading =
                 match compute_raw_heading(imu.as_ref(), parallel_indices.as_ref(), forward) {
@@ -573,14 +814,19 @@ impl TrackingRig {
                         if let Some(fallback_heading) = fallback {
                             fallback_heading
                         } else {
-                            return;
+                            data.borrow_mut().last_error = Some(TrackingError::HeadingUnavailable);
+                            continue;
                         }
                     }
                     Err(HeadingError::Rotary) if imu.is_some() => {
                         imu = None;
+                        data.borrow_mut().last_error = Some(TrackingError::HeadingUnavailable);
                         continue;
                     }
-                    Err(_) => continue,
+                    Err(_) => {
+                        data.borrow_mut().last_error = Some(TrackingError::HeadingUnavailable);
+                        continue;
+                    }
                 };
 
             let delta_heading = (raw_heading - prev_raw_heading).remainder(QAngle::TAU);
@@ -633,8 +879,9 @@ impl TrackingRig {
                 0.0
             };
 
-            let dt = prev_time.elapsed().as_secs_f64();
-            prev_time = Instant::now();
+            let updated_at = Instant::now();
+            let dt = updated_at.duration_since(prev_time).as_secs_f64();
+            prev_time = updated_at;
 
             let forward_travel = if forward_count > 0.0 {
                 travel_sum / forward_count
@@ -666,12 +913,41 @@ impl TrackingRig {
             let dy_field = local_x * libm::sin(avg_heading.as_radians())
                 + local_y * libm::cos(avg_heading.as_radians());
 
+            let motion = match BodyMotion::new(
+                QLength::from_meters(local_x),
+                QLength::from_meters(local_y),
+                QAngle::from_radians(delta_heading.as_radians()),
+            ) {
+                Ok(motion) => motion,
+                Err(error) => {
+                    data.borrow_mut().last_error = Some(TrackingError::Estimator(error));
+                    continue;
+                }
+            };
+
             let mut state = data.borrow_mut();
-            let (x, y) = (state.pose.position().x, state.pose.position().y);
-            state.pose = Pose::new(
-                Vec2::<f64>::new(x + dx_field, y + dy_field),
-                raw_heading + state.heading_offset,
-            );
+            let current_pose = state.pose;
+            if let (Some(covariance), Some(motion_noise)) = (state.covariance, state.motion_noise) {
+                match PoseEstimate::new(current_pose, covariance).predict(motion, motion_noise) {
+                    Ok(estimate) => {
+                        state.pose = estimate.pose();
+                        state.covariance = Some(estimate.covariance());
+                    }
+                    Err(error) => {
+                        state.last_error = Some(TrackingError::Estimator(error));
+                        continue;
+                    }
+                }
+            } else {
+                let (x, y) = (current_pose.position().x, current_pose.position().y);
+                state.pose = Pose::new(
+                    Vec2::<f64>::new(x + dx_field, y + dy_field),
+                    raw_heading + state.heading_offset,
+                );
+            }
+            state.last_motion = motion;
+            state.updated_at = updated_at;
+            state.last_error = None;
             state.raw_heading = raw_heading;
             state.forward_travel = forward_travel;
             state.linear_velocity = linear_velocity;
@@ -688,6 +964,16 @@ impl TrackingRig {
 struct TrackingData {
     /// Current pose estimate (position and heading)
     pose: Pose,
+    /// Optional pose covariance, enabled by `configure_prediction`.
+    covariance: Option<PoseCovariance>,
+    /// Per-step process noise for covariance propagation.
+    motion_noise: Option<MotionNoise>,
+    /// Most recently integrated local-frame motion.
+    last_motion: BodyMotion,
+    /// Time of the most recently integrated pose.
+    updated_at: Instant,
+    /// Most recent rejected sensor or prediction input.
+    last_error: Option<TrackingError>,
     /// Raw heading from IMU or wheel differential (without offset)
     raw_heading: QAngle,
     /// Offset applied to raw heading to get final heading
@@ -829,10 +1115,35 @@ fn wheel_heading(
         return None;
     }
 
-    let left_travel = forward[left_index].distance().as_meters();
-    let right_travel = forward[right_index].distance().as_meters();
+    let left_travel = forward[left_index].try_distance().ok()?.as_meters();
+    let right_travel = forward[right_index].try_distance().ok()?.as_meters();
 
     Some(QAngle::from_radians(
         (right_travel - left_travel) / track_width,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracking_wheel_rotation_converts_to_circumference_distance() {
+        let diameter = QLength::from_meters(0.1);
+        let travel = wheel_travel(diameter, QAngle::TAU, 1.0).unwrap();
+
+        assert!((travel.as_meters() - 0.1 * core::f64::consts::PI).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tracking_wheel_gearing_scales_distance_and_rejects_invalid_ratio() {
+        let diameter = QLength::from_meters(0.1);
+        let travel = wheel_travel(diameter, QAngle::TAU, 2.0).unwrap();
+
+        assert!((travel.as_meters() - 0.05 * core::f64::consts::PI).abs() < 1e-12);
+        assert_eq!(
+            wheel_travel(diameter, QAngle::TAU, 0.0).unwrap_err(),
+            TrackingWheelReadError::InvalidReading
+        );
+    }
 }

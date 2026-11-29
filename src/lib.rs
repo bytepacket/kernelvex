@@ -47,16 +47,30 @@
 //! |--------|-------------|
 //! | [`control`] | PID controllers, feedforward, RAMSETE, pure pursuit |
 //! | [`dt`] | Drivetrain models and motor groups |
-//! | [`motion`] | Motion profiles and trajectories |
+//! | [`motion`] | Distance-parameterized paths, motion profiles, and trajectories |
 //! | [`odom`] | Odometry, pose estimation, tracking wheels |
 //! | [`util`] | Type-safe units, logging, solenoid groups |
 
 pub use odom::chassis::{DriveError, OdomChassis};
-pub use odom::wheel::{OmniWheel, TrackingRig, TrackingWheel};
+pub use odom::estimate::{
+    BodyMotion, EstimatorError, MotionNoise, PoseCovariance, PoseEstimate,
+    ScalarUpdateDiagnostics, ScalarUpdateOutcome,
+};
+pub use odom::range::{
+    DistanceReadError, DistanceSensorReader, FieldBounds, FieldWall, RangeGeometryError,
+    RangeObservation, RangeObservationError, RangeSensorMount, RangeUpdateConfig,
+    RangeUpdateDiagnostics, RangeUpdateError, RangeUpdateOutcome, WallRangePrediction,
+    predict_wall_range,
+};
+pub use odom::wheel::{
+    OmniWheel, TrackingError, TrackingRig, TrackingRigInitError, TrackingWheel,
+    TrackingWheelReadError,
+};
 
 pub use control::ramsete::{RamseteController, RamseteReference};
+pub use motion::path::{Path, PathError, PathPoint};
 pub use motion::profile::TrapezoidalConstraints;
-pub use motion::trajectory::{Trajectory, TrajectoryPoint};
+pub use motion::trajectory::{Trajectory, TrajectoryError, TrajectoryPoint};
 pub use odom::{pose::Pose, wheel::*};
 pub use util::controller::*;
 

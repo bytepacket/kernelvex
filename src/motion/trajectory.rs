@@ -102,6 +102,23 @@ pub struct Trajectory {
     points: Vec<TrajectoryPoint>,
 }
 
+/// Invalid trajectory data or Bézier-to-trajectory generation parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrajectoryError {
+    /// A point contains a non-finite pose, velocity, or timestamp value.
+    NonFinitePoint,
+    /// Points must have strictly increasing timestamps.
+    NonIncreasingTime,
+    /// At least two samples are required to generate a trajectory.
+    TooFewSamples,
+    /// Total duration must be finite and greater than zero.
+    InvalidDuration,
+    /// Linear velocity must be finite.
+    InvalidVelocity,
+    /// The Bézier curve has no measurable length.
+    DegenerateCurve,
+}
+
 impl Trajectory {
     /// Creates an empty trajectory.
     #[inline]
@@ -109,14 +126,32 @@ impl Trajectory {
         Self { points: Vec::new() }
     }
 
-    /// Creates a trajectory from time-ordered points.
+    /// Creates a trajectory from finite, strictly time-ordered points.
     ///
     /// # Arguments
     ///
-    /// * `points` - Vector of trajectory points, must be in ascending time order
+    /// * `points` - Vector of trajectory points, with timestamps in ascending order
+    ///
+    /// # Panics
+    ///
+    /// Panics if a point is non-finite or timestamps are not strictly increasing.
     #[inline]
-    pub const fn from_points(points: Vec<TrajectoryPoint>) -> Self {
-        Self { points }
+    pub fn from_points(points: Vec<TrajectoryPoint>) -> Self {
+        Self::try_from_points(points).expect("invalid trajectory points")
+    }
+
+    /// Creates a trajectory after validating its points and timestamp ordering.
+    pub fn try_from_points(points: Vec<TrajectoryPoint>) -> Result<Self, TrajectoryError> {
+        let mut previous_time = None;
+        for point in &points {
+            validate_point(point)?;
+            if previous_time.is_some_and(|time| point.time.as_sec() <= time) {
+                return Err(TrajectoryError::NonIncreasingTime);
+            }
+            previous_time = Some(point.time.as_sec());
+        }
+
+        Ok(Self { points })
     }
 
     /// Returns a read-only view of trajectory points.
@@ -136,9 +171,27 @@ impl Trajectory {
 
     /// Adds a point to the end of the trajectory.
     ///
-    /// Points should be added in ascending time order.
+    /// Points must be added in strictly ascending time order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the point is non-finite or its timestamp is not later than the last point.
     pub fn push(&mut self, point: TrajectoryPoint) {
+        self.try_push(point).expect("invalid trajectory point");
+    }
+
+    /// Adds a finite point whose timestamp is strictly later than the last point.
+    pub fn try_push(&mut self, point: TrajectoryPoint) -> Result<(), TrajectoryError> {
+        validate_point(&point)?;
+        if self
+            .points
+            .last()
+            .is_some_and(|last| point.time.as_sec() <= last.time.as_sec())
+        {
+            return Err(TrajectoryError::NonIncreasingTime);
+        }
         self.points.push(point);
+        Ok(())
     }
 
     /// Samples the trajectory at the given time with interpolation.
@@ -160,6 +213,9 @@ impl Trajectory {
     /// Position and heading are linearly interpolated. Heading interpolation
     /// takes the shortest angular path.
     pub fn sample(&self, time: QTime) -> Option<TrajectoryPoint> {
+        if !time.as_sec().is_finite() {
+            return None;
+        }
         let first = self.points.first()?;
         let last = self.points.last()?;
 
@@ -238,6 +294,19 @@ impl Trajectory {
     ) -> Self {
         Bezier::new(p0, p1, p2, p3).to_trajectory(total_time, samples, linear_velocity)
     }
+
+    /// Fallible counterpart to [`from_cubic_bezier`](Self::from_cubic_bezier).
+    pub fn try_from_cubic_bezier(
+        p0: Vec2<f64>,
+        p1: Vec2<f64>,
+        p2: Vec2<f64>,
+        p3: Vec2<f64>,
+        total_time: QTime,
+        samples: usize,
+        linear_velocity: f64,
+    ) -> Result<Self, TrajectoryError> {
+        Bezier::new(p0, p1, p2, p3).try_to_trajectory(total_time, samples, linear_velocity)
+    }
 }
 
 impl Default for Trajectory {
@@ -272,10 +341,21 @@ fn interpolate_pose(a: Pose, b: Pose, t: f64) -> Pose {
     let (ax, ay) = (a.position().x, a.position().y);
     let (bx, by) = (b.position().x, b.position().y);
     let heading = lerp_angle(a.heading(), b.heading(), t);
-    Pose::new(
-        Vec2::<f64>::new(lerp(ax, bx, t), lerp(ay, by, t)),
-        heading,
-    )
+    Pose::new(Vec2::<f64>::new(lerp(ax, bx, t), lerp(ay, by, t)), heading)
+}
+
+fn validate_point(point: &TrajectoryPoint) -> Result<(), TrajectoryError> {
+    let position = point.pose.position();
+    if !position.x.is_finite()
+        || !position.y.is_finite()
+        || !point.pose.heading().as_radians().is_finite()
+        || !point.linear_velocity.is_finite()
+        || !point.angular_velocity.is_finite()
+        || !point.time.as_sec().is_finite()
+    {
+        return Err(TrajectoryError::NonFinitePoint);
+    }
+    Ok(())
 }
 
 /// A cubic Bézier curve defined by start, end, and two control points.
@@ -356,12 +436,10 @@ impl Bezier {
     ///
     /// # Panics
     ///
-    /// Panics if t > 1.0.
+    /// Panics if `t` is non-finite or outside `[0, 1]`.
     #[inline]
     pub fn point(&self, t: f64) -> Vec2<f64> {
-        {
-            assert!(t <= Self::T_MAX, "time cannot exceed 1");
-        }
+        validate_bezier_parameter(t);
 
         let u = 1.0 - t;
         let tt = t * t;
@@ -387,12 +465,10 @@ impl Bezier {
     ///
     /// # Panics
     ///
-    /// Panics if t > 1.0.
+    /// Panics if `t` is non-finite or outside `[0, 1]`.
     #[inline]
     pub fn tangent(&self, t: f64) -> Vec2<f64> {
-        {
-            assert!(t <= Self::T_MAX, "time cannot exceed 1");
-        }
+        validate_bezier_parameter(t);
 
         let u = 1.0 - t;
         let tt = t * t;
@@ -415,12 +491,10 @@ impl Bezier {
     ///
     /// # Panics
     ///
-    /// Panics if t > 1.0.
+    /// Panics if `t` is non-finite or outside `[0, 1]`.
     #[inline]
     pub fn heading(&self, t: f64) -> QAngle {
-        {
-            assert!(t <= Self::T_MAX, "time cannot exceed 1");
-        }
+        validate_bezier_parameter(t);
 
         let tan = self.tangent(t);
         QAngle::from_radians(libm::atan2(tan.y, tan.x))
@@ -441,11 +515,9 @@ impl Bezier {
     ///
     /// # Panics
     ///
-    /// Panics if t > 1.0.
+    /// Panics if `t` is non-finite or outside `[0, 1]`.
     pub fn derivative(&self, t: f64) -> Vec2<f64> {
-        {
-            assert!(t <= Self::T_MAX, "time cannot exceed 1");
-        }
+        validate_bezier_parameter(t);
 
         let u = 1.0 - t;
 
@@ -483,6 +555,22 @@ impl Bezier {
             return Trajectory::new();
         }
 
+        self.try_to_trajectory(total_time, samples, linear_velocity)
+            .expect("invalid Bézier trajectory parameters")
+    }
+
+    /// Fallible counterpart to [`to_trajectory`](Self::to_trajectory).
+    pub fn try_to_trajectory(
+        &self,
+        total_time: QTime,
+        samples: usize,
+        linear_velocity: f64,
+    ) -> Result<Trajectory, TrajectoryError> {
+        if samples < 2 {
+            return Err(TrajectoryError::TooFewSamples);
+        }
+        validate_generation_parameters(total_time, linear_velocity)?;
+
         let dt = total_time.as_sec() / (samples as f64 - 1.0);
         let mut points = Vec::with_capacity(samples);
         let mut headings = Vec::with_capacity(samples);
@@ -500,19 +588,123 @@ impl Bezier {
             ));
         }
 
-        for i in 0..samples {
-            let angular_velocity = if i + 1 < samples {
-                let dtheta = (headings[i + 1] - headings[i]).remainder(QAngle::TAU);
-                dtheta.as_radians() / dt
-            } else if i > 0 {
-                let dtheta = (headings[i] - headings[i - 1]).remainder(QAngle::TAU);
-                dtheta.as_radians() / dt
-            } else {
-                0.0
-            };
-            points[i].angular_velocity = angular_velocity;
+        set_angular_velocities(&mut points, &headings, dt);
+
+        Trajectory::try_from_points(points)
+    }
+
+    /// Generates a trajectory with approximately equal-distance samples.
+    ///
+    /// The curve is numerically arc-length parameterized, then sampled at
+    /// equal distances and equal time intervals. Linear velocity is set to
+    /// approximate path length divided by total duration.
+    pub fn to_trajectory_by_arc_length(
+        &self,
+        total_time: QTime,
+        samples: usize,
+    ) -> Result<Trajectory, TrajectoryError> {
+        if samples < 2 {
+            return Err(TrajectoryError::TooFewSamples);
+        }
+        validate_duration(total_time)?;
+
+        const ARC_LENGTH_SUBDIVISIONS: usize = 1000;
+        let mut lookup = Vec::with_capacity(ARC_LENGTH_SUBDIVISIONS + 1);
+        lookup.push((0.0, 0.0));
+        let mut previous = self.point(0.0);
+        let mut total_length = 0.0;
+        for index in 1..=ARC_LENGTH_SUBDIVISIONS {
+            let t = index as f64 / ARC_LENGTH_SUBDIVISIONS as f64;
+            let current = self.point(t);
+            let dx = current.x - previous.x;
+            let dy = current.y - previous.y;
+            total_length += libm::sqrt(dx * dx + dy * dy);
+            lookup.push((t, total_length));
+            previous = current;
+        }
+        if !total_length.is_finite() {
+            return Err(TrajectoryError::NonFinitePoint);
+        }
+        if total_length <= f64::EPSILON {
+            return Err(TrajectoryError::DegenerateCurve);
         }
 
-        Trajectory::from_points(points)
+        let dt = total_time.as_sec() / (samples as f64 - 1.0);
+        let linear_velocity = total_length / total_time.as_sec();
+        let mut points = Vec::with_capacity(samples);
+        let mut headings = Vec::with_capacity(samples);
+        for index in 0..samples {
+            let target_length = total_length * index as f64 / (samples as f64 - 1.0);
+            let upper_index = lookup
+                .partition_point(|(_, length)| *length < target_length)
+                .min(lookup.len() - 1);
+            let t = if upper_index == 0 {
+                lookup[0].0
+            } else {
+                let (lower_t, lower_length) = lookup[upper_index - 1];
+                let (upper_t, upper_length) = lookup[upper_index];
+                let fraction = if upper_length > lower_length {
+                    (target_length - lower_length) / (upper_length - lower_length)
+                } else {
+                    0.0
+                };
+                lower_t + (upper_t - lower_t) * fraction
+            };
+            let heading = self.heading(t);
+            headings.push(heading);
+            points.push(TrajectoryPoint::new(
+                Pose::new(self.point(t), heading),
+                linear_velocity,
+                0.0,
+                QTime::from_sec(dt * index as f64),
+            ));
+        }
+
+        set_angular_velocities(&mut points, &headings, dt);
+        Trajectory::try_from_points(points)
+    }
+}
+
+fn validate_bezier_parameter(t: f64) {
+    assert!(
+        t.is_finite() && (0.0..=Bezier::T_MAX).contains(&t),
+        "Bézier parameter must be finite and within [0, 1]"
+    );
+}
+
+fn validate_generation_parameters(
+    total_time: QTime,
+    linear_velocity: f64,
+) -> Result<(), TrajectoryError> {
+    validate_duration(total_time)?;
+    if !linear_velocity.is_finite() {
+        return Err(TrajectoryError::InvalidVelocity);
+    }
+    Ok(())
+}
+
+fn validate_duration(total_time: QTime) -> Result<(), TrajectoryError> {
+    if !total_time.as_sec().is_finite() || total_time.as_sec() <= 0.0 {
+        return Err(TrajectoryError::InvalidDuration);
+    }
+    Ok(())
+}
+
+fn set_angular_velocities(points: &mut [TrajectoryPoint], headings: &[QAngle], dt: f64) {
+    for index in 0..points.len() {
+        let angular_velocity = if index + 1 < points.len() {
+            (headings[index + 1] - headings[index])
+                .remainder(QAngle::TAU)
+                .as_radians()
+                / dt
+        } else if index > 0 {
+            (headings[index] - headings[index - 1])
+                .remainder(QAngle::TAU)
+                .as_radians()
+                / dt
+        } else {
+            0.0
+        };
+        points[index].angular_velocity = angular_velocity;
     }
 }

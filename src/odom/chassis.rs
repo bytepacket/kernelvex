@@ -34,16 +34,22 @@
 //! chassis.shoot_to_pose(target_pose).await?;
 //! ```
 
+use crate::odom::range::{
+    FieldBounds, RangeObservation, RangeSensorMount, RangeUpdateConfig, RangeUpdateError,
+    RangeUpdateOutcome,
+};
 use crate::FeedForward;
 use crate::GroupErrors;
 use crate::PurePursuit;
 use crate::Tank;
 use crate::{AngularPid, Pid};
 use crate::{DifferentialDrive, Drivetrain, Pose, TrackingRig};
+use crate::{PoseEstimate, TrackingSnapshot};
 use crate::{QAngle, QLength, QTime};
 use crate::{RamseteController, RamseteReference};
 use crate::{Trajectory, TrapezoidalConstraints};
 use core::time::Duration;
+use std::time::Instant;
 use vexide::smart::{imu::InertialSensor, motor::Motor};
 use vexide_async::time::sleep;
 
@@ -274,10 +280,19 @@ impl OdomChassis {
     ///
     /// The current heading as a [`QAngle`]
     pub fn heading(&self) -> QAngle {
+        self.heading_if_available()
+            .unwrap_or(QAngle::from_radians(0.0))
+    }
+
+    /// Returns the current IMU heading, or `None` when the read fails.
+    ///
+    /// Estimator code should use this method rather than treating a failed IMU
+    /// read as a valid zero-heading measurement.
+    pub fn heading_if_available(&self) -> Option<QAngle> {
         self.imu
             .heading()
-            .map(|a| QAngle::from_radians(a.as_radians()))
-            .unwrap_or(QAngle::from_radians(0.0))
+            .ok()
+            .map(|angle| QAngle::from_radians(angle.as_radians()))
     }
 
     /// Drives the robot straight for a specified distance using a trapezoidal motion profile.
@@ -640,7 +655,49 @@ impl OdomChassis {
     ///
     /// * `pose` - The new pose to set
     pub fn set_pose(&mut self, pose: &Pose) {
-        self.pose = pose.clone();
+        self.pose = *pose;
+        if let Some(tracking) = self.tracking.as_ref() {
+            tracking.set_pose(*pose);
+        }
+    }
+
+    /// Sets the canonical chassis pose and its covariance when odometry is enabled.
+    ///
+    /// Without a tracking rig, only the chassis' fallback pose is updated and
+    /// no covariance-based estimate is available.
+    pub fn set_estimate(&mut self, estimate: PoseEstimate) {
+        self.pose = estimate.pose();
+        if let Some(tracking) = self.tracking.as_ref() {
+            tracking.set_estimate(estimate);
+        }
+    }
+
+    /// Returns the latest tracking snapshot, when a tracking rig is configured.
+    pub fn tracking_snapshot(&self) -> Option<TrackingSnapshot> {
+        self.tracking.as_ref().map(TrackingRig::snapshot)
+    }
+
+    /// Returns the current pose and covariance, when prediction is configured.
+    pub fn estimate(&self) -> Option<PoseEstimate> {
+        self.tracking.as_ref().and_then(TrackingRig::estimate)
+    }
+
+    /// Applies a gated distance observation to the tracking rig's canonical estimate.
+    ///
+    /// Returns [`RangeUpdateError::CovarianceUnavailable`] when no tracking rig
+    /// with a covariance estimate is configured.
+    pub fn apply_range_observation(
+        &self,
+        observation: &RangeObservation,
+        mount: RangeSensorMount,
+        field: FieldBounds,
+        now: Instant,
+        config: RangeUpdateConfig,
+    ) -> Result<RangeUpdateOutcome, RangeUpdateError> {
+        self.tracking
+            .as_ref()
+            .ok_or(RangeUpdateError::CovarianceUnavailable)?
+            .apply_range_observation(observation, mount, field, now, config)
     }
 
     /// Returns the current pose estimate.
@@ -652,7 +709,10 @@ impl OdomChassis {
     ///
     /// The current pose estimate
     pub fn get_pose(&self) -> Pose {
-        self.pose
+        self.tracking
+            .as_ref()
+            .map(TrackingRig::pose)
+            .unwrap_or(self.pose)
     }
 
     /// Turns the robot to face a target pose.

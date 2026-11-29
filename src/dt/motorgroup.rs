@@ -121,6 +121,7 @@ impl MotorGroup {
     /// let group = MotorGroup::new([motor1, motor2]);
     /// ```
     pub fn new<const N: usize>(motors: [Motor; N]) -> Self {
+        assert!(N > 0, "a motor group must contain at least one motor");
         MotorGroup {
             motors: Arc::new(Mutex::new(Vec::from(motors))),
         }
@@ -325,6 +326,34 @@ impl MotorGroup {
 
         if errors.is_empty() {
             Ok(total_rpm / guard.len() as i32)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Returns the average encoder position of all motors in the group.
+    ///
+    /// Motor directions are respected by Vexide, so configure motors on each
+    /// side consistently before using this for drivetrain odometry.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(QAngle)` - Average motor position
+    /// * `Err(GroupErrors)` - One or more motor encoders failed to read
+    pub async fn position(&self) -> Result<QAngle, GroupErrors> {
+        let guard = self.motors.lock().await;
+        let mut errors = GroupErrors::new();
+        let mut total_radians = 0.0;
+
+        for motor in guard.iter() {
+            match motor.position() {
+                Ok(position) => total_radians += position.as_radians(),
+                Err(error) => errors.push(error),
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(QAngle::from_radians(total_radians / guard.len() as f64))
         } else {
             Err(errors)
         }
